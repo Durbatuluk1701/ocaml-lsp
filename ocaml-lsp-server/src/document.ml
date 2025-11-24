@@ -227,6 +227,7 @@ let syntax = function
 let text t = Text_document.text (tdoc t)
 let source t = Msource.make (text t)
 let version t = Text_document.version (tdoc t)
+let position_encoding t = Text_document.position_encoding (tdoc t)
 
 let make_merlin wheel merlin_db pipeline tdoc syntax =
   let* timer = Lev_fiber.Timer.Wheel.task wheel in

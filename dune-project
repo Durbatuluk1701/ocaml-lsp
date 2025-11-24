@@ -45,6 +45,7 @@ possible and does not make any assumptions about IO.
  (synopsis "LSP Server for OCaml")
  (description "An LSP server for OCaml.")
  (depends
+  uutf
   yojson
   (base (>= v0.16.0))
   (lsp (= :version))

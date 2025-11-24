@@ -3,6 +3,49 @@ open Fiber.O
 module Array_view = Lsp.Private.Array_view
 module Parsetree_utils = Merlin_analysis.Parsetree_utils
 
+let utf16_len s =
+  let decoder = Uutf.decoder ~encoding:`UTF_8 (`String s) in
+  let rec loop count =
+    match Uutf.decode decoder with
+    | `Uchar u ->
+      let len = Uchar.utf_16_byte_length u / 2 in
+      loop (count + len)
+    | `End -> count
+    | `Malformed _ -> loop (count + 1)
+    | `Await -> loop count
+  in
+  loop 0
+;;
+
+module Range_encoding = struct
+  let of_loc_opt (loc : Loc.t) source encoding =
+    match encoding with
+    | `UTF8 -> Range.of_loc_opt loc
+    | `UTF16 ->
+      if loc.loc_ghost
+      then None
+      else
+        let open Option.O in
+        let* start_pos = Position.of_lexical_position loc.loc_start in
+        let+ end_pos = Position.of_lexical_position loc.loc_end in
+        let convert_pos (pos : Position.t) (lex_pos : Lexing.position) =
+          let pos_bol = lex_pos.pos_bol in
+          let pos_cnum = lex_pos.pos_cnum in
+          let len = pos_cnum - pos_bol in
+          if len < 0 || pos_bol < 0 || pos_cnum > String.length source
+          then pos.character
+          else
+            let prefix = String.sub source ~pos:pos_bol ~len in
+            utf16_len prefix
+        in
+        let start_char = convert_pos start_pos loc.loc_start in
+        let end_char = convert_pos end_pos loc.loc_end in
+        { Range.start = { start_pos with character = start_char }
+        ; end_ = { end_pos with character = end_char }
+        }
+  ;;
+end
+
 (* TODO:
 
    - [x] support textDocument/semanticTokens/full
@@ -152,7 +195,12 @@ module Tokens : sig
   type t
 
   val create : unit -> t
-  val append_token : t -> Loc.t -> Token_type.t -> Token_modifiers_set.t -> unit
+  val append_token
+    :  t
+    -> Range.t option
+    -> Token_type.t
+    -> Token_modifiers_set.t
+    -> unit
 
   val append_token'
     :  t
@@ -179,23 +227,20 @@ end = struct
 
   let create () : t = { tokens = []; count = 0 }
 
-  let append_token : t -> Loc.t -> Token_type.t -> Token_modifiers_set.t -> unit =
-    fun t loc token_type token_modifiers ->
-    if loc.loc_ghost
-    then ()
-    else (
-      let range = Range.of_loc_opt loc in
-      Option.iter range ~f:(fun ({ start; end_ } : Range.t) ->
-        (* TODO: we currently don't handle multi-line range; could handle if
-           client supports it - see client's capabilities on initialization *)
-        if Int.equal start.line end_.line
-        then (
-          let new_token : token =
-            let length = end_.character - start.character in
-            { start; length; token_type; token_modifiers }
-          in
-          t.tokens <- new_token :: t.tokens;
-          t.count <- t.count + 1)))
+  let append_token : t -> Range.t option -> Token_type.t -> Token_modifiers_set.t -> unit
+    =
+    fun t range token_type token_modifiers ->
+    Option.iter range ~f:(fun ({ start; end_ } : Range.t) ->
+      (* TODO: we currently don't handle multi-line range; could handle if
+         client supports it - see client's capabilities on initialization *)
+      if Int.equal start.line end_.line
+      then (
+        let new_token : token =
+          let length = end_.character - start.character in
+          { start; length; token_type; token_modifiers }
+        in
+        t.tokens <- new_token :: t.tokens;
+        t.count <- t.count + 1))
   ;;
 
   let append_token'
@@ -277,6 +322,7 @@ end
 (** To traverse OCaml parsetree and produce semantic tokens. *)
 module Parsetree_fold (M : sig
     val source : string
+    val position_encoding : [ `UTF8 | `UTF16 ]
   end) : sig
   val apply : Mreader.parsetree -> Tokens.t
 end = struct
@@ -290,7 +336,8 @@ end = struct
   ;;
 
   let add_token loc token_type token_modifiers =
-    Tokens.append_token tokens loc token_type token_modifiers
+    let range = Range_encoding.of_loc_opt loc M.source M.position_encoding in
+    Tokens.append_token tokens range token_type token_modifiers
   ;;
 
   let add_token' pos ~length token_type token_modifiers =
@@ -308,7 +355,15 @@ end = struct
     if loc.loc_ghost
     then ()
     else (
-      let start = Position.of_lexical_position loc.loc_start in
+      (* This logic seems broken for UTF-16, since Position.of_lexical_position
+         calculates character offset using bytes (pos_cnum - pos_bol).
+         We need to correct the start position if encoding is UTF-16. *)
+      let start =
+        match M.position_encoding with
+        | `UTF8 -> Position.of_lexical_position loc.loc_start
+        | `UTF16 ->
+          Option.map (Range_encoding.of_loc_opt loc M.source `UTF16) ~f:(fun r -> r.start)
+      in
       match start with
       | None -> ()
       | Some start ->
@@ -316,38 +371,67 @@ end = struct
         let i = ref 0 in
         let line = ref start.line in
         let character = ref start.character in
-        let parse_word () : Position.t * [ `Length of int ] =
-          let left_pos = { Position.line = !line; character = !character } in
-          while
-            !i < String.length lid
-            &&
-            match lid.[!i] with
-            | '\n' | ' ' | '.' -> false
-            | _ -> true
-          do
-            incr character;
-            incr i
-          done;
-          left_pos, `Length (!character - left_pos.character)
-        in
-        while !i < String.length lid do
-          match lid.[!i] with
-          | '\n' ->
-            incr line;
-            character := 0;
-            incr i
-          | ' ' | '.' ->
-            incr character;
-            incr i
-          | _ ->
-            let pos, `Length length = parse_word () in
-            let token_type, mods =
-              if !i = String.length lid
-              then rightmost_name, modifiers
-              else Token_type.module_, Token_modifiers_set.empty
+        let decoder = Uutf.decoder ~encoding:`UTF_8 (`String lid) in
+        let rec loop word_start =
+          match Uutf.decode decoder with
+          | `Uchar u ->
+            let len_bytes = Uchar.utf_8_byte_length u in
+            let len_utf16 = Uchar.utf_16_byte_length u / 2 in
+            let is_delimiter =
+              match Uchar.to_int u with
+              | 10 (* \n *) | 32 (* space *) | 46 (* . *) -> true
+              | _ -> false
             in
-            add_token' pos ~length token_type mods
-        done)
+            if is_delimiter
+            then (
+              Option.iter word_start ~f:(fun start ->
+                let length = !character - start.Position.character in
+                let token_type, mods =
+                  Token_type.module_, Token_modifiers_set.empty
+                in
+                add_token' start ~length token_type mods);
+              (match Uchar.to_int u with
+               | 10 (* \n *) ->
+                 incr line;
+                 character := 0
+               | _ ->
+                 let char_inc =
+                   match M.position_encoding with
+                   | `UTF8 -> len_bytes
+                   | `UTF16 -> len_utf16
+                 in
+                 character := !character + char_inc);
+              i := !i + len_bytes;
+              loop None)
+            else (
+              let current_pos =
+                { Position.line = !line; character = !character }
+              in
+              let word_start = Option.value word_start ~default:current_pos in
+              i := !i + len_bytes;
+              let char_inc =
+                match M.position_encoding with
+                | `UTF8 -> len_bytes
+                | `UTF16 -> len_utf16
+              in
+              character := !character + char_inc;
+              loop (Some word_start))
+          | `End ->
+            Option.iter word_start ~f:(fun start ->
+              let length = !character - start.Position.character in
+              let token_type, mods =
+                if !i = String.length lid
+                then rightmost_name, modifiers
+                else Token_type.module_, Token_modifiers_set.empty
+              in
+              add_token' start ~length token_type mods)
+          | `Malformed _ ->
+            i := !i + 1;
+            character := !character + 1;
+            loop word_start
+          | `Await -> loop word_start
+        in
+        loop None)
   ;;
 
   let constructor_arguments
@@ -886,6 +970,7 @@ let compute_tokens doc =
   let module Fold =
     Parsetree_fold (struct
       let source = Msource.text source
+      let position_encoding = Document.position_encoding (Document.Merlin.to_doc doc)
     end)
   in
   Fold.apply parsetree

@@ -41,6 +41,7 @@ val make
 val uri : t -> Uri.t
 val text : t -> string
 val source : t -> Msource.t
+val position_encoding : t -> [ `UTF8 | `UTF16 ]
 
 module Merlin : sig
   type doc := t
